@@ -16,17 +16,23 @@ from lending.recall import recall_credit
 from lending.receipts import read_loan_status, require_grant_receipt
 from release.archive import read_record
 from release.publication import issue_release
+from release.round_sign import install_round_record, sign_round
 from review_desk.admission import admit_segment
 from review_desk.claims import claim_credit
+from review_desk.charwork import (
+    abandon_mark, approve_round, install_mark, list_marks, reopen_round, replace_settings,
+    round_view, set_pins, submit_mark,
+)
 from review_desk.corrections import submit_correction
 from review_desk.settlement import close_loan, read_loan_settlement, register_grant
 from review_desk.worklog import DeskSnapshot, read_desk_snapshot
 from segments.intake import ingest_transcript
 from segments.manifest import list_segments
+from segments.relisten import create_relisten, install_relisten, parse_transcript
 from segments.replica import install_manifest
 from session.closing import close_session, freeze_secondary
 from session.opening import load_session, open_session
-from session.stations import Problem, require_station, text_value, transaction
+from session.stations import Problem, require_open_session, require_station, text_value, transaction
 
 
 SCHEMA = '''
@@ -85,6 +91,22 @@ CREATE TABLE IF NOT EXISTS revisions (
 CREATE TABLE IF NOT EXISTS archive (
     session_id TEXT NOT NULL REFERENCES sessions, kind TEXT NOT NULL CHECK (kind IN ('release','handover')),
     record_id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, kind, record_id)
+);
+CREATE TABLE IF NOT EXISTS relistens (
+    session_id TEXT NOT NULL REFERENCES sessions, batch_id TEXT NOT NULL, relisten_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (session_id, batch_id, relisten_id)
+);
+CREATE TABLE IF NOT EXISTS round_marks (
+    session_id TEXT NOT NULL REFERENCES sessions, batch_id TEXT NOT NULL, station_id TEXT NOT NULL,
+    request_id TEXT NOT NULL, admission_id INTEGER NOT NULL, old_start INTEGER NOT NULL,
+    old_end INTEGER NOT NULL, original TEXT NOT NULL, replacement TEXT NOT NULL,
+    PRIMARY KEY (session_id, batch_id, station_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS round_settings (
+    session_id TEXT NOT NULL REFERENCES sessions, batch_id TEXT NOT NULL, relisten_id TEXT NOT NULL,
+    pins TEXT NOT NULL, abandoned TEXT NOT NULL, approval TEXT, reopened INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, batch_id, relisten_id)
 );
 '''
 
@@ -237,11 +259,117 @@ class DeskService:
         require_station(db, session_id, role='main')
         return read_record(db, session_id, kind, record_id)
 
+    # -- re-listened rounds ------------------------------------------------
+    def relisten(self, db, session_id, batch_id, relisten_id, transcript):
+        utterances = parse_transcript(transcript)
+        with transaction(db):
+            require_station(db, session_id)
+            require_open_session(db, session_id)
+            rules = load_session(db, session_id).rules
+            record = create_relisten(db, session_id, batch_id, relisten_id, utterances, rules)
+            policy = asdict(load_session(db, session_id))
+        sync = self._sync('_relisten', {'policy': policy, 'session_id': session_id,
+                                        'batch_id': batch_id, 'record': record})
+        return {'session_id': session_id, 'batch_id': batch_id, 'relisten_id': relisten_id,
+                'segments': record['segments'], 'new_text': record['new_text'],
+                'old_text': record['old_text'], 'peer_sync': sync}
+
+    def install_round(self, db, policy, session_id, batch_id, record):
+        opened = open_session(db, self.role, **policy)
+        require_station(db, opened.session_id)
+        install_relisten(db, opened.session_id, batch_id, record['relisten_id'],
+                         record['fingerprint'],
+                         {key: record[key] for key in ('old_text', 'old_segments', 'new_text', 'segments')})
+        return {'installed': record['relisten_id']}
+
+    def round(self, db, session_id, batch_id, relisten_id):
+        with transaction(db, write=False):
+            require_station(db, session_id)
+            return round_view(db, session_id, batch_id, relisten_id)
+
+    def mark(self, db, station_id, admission_id, request_id, old_start, old_end, original, replacement):
+        mark = submit_mark(db, station_id, admission_id, request_id, old_start, old_end,
+                           original, replacement)
+        sync = self._sync('_round-mark', {'mark': mark})
+        return {'mark': mark, 'peer_sync': sync}
+
+    def install_mark(self, db, mark):
+        return {'mark': install_mark(db, mark)}
+
+    def mark_list(self, db, session_id, batch_id):
+        with transaction(db, write=False):
+            require_station(db, session_id)
+            return {'marks': list_marks(db, session_id, batch_id)}
+
+    def _sync_settings(self, db, session_id, view, batch_id, relisten_id):
+        try:
+            policy = asdict(load_session(db, session_id))
+        except Problem:
+            return 'pending'
+        return self._sync('_round-settings', {
+            'policy': policy, 'session_id': session_id, 'batch_id': batch_id,
+            'relisten_id': relisten_id, 'pins': view['pins'],
+            'abandoned': view['abandoned'], 'approval': view['approval'],
+            'reopened': view['reopen_count']})
+
+    def pin(self, db, session_id, batch_id, relisten_id, pins):
+        view = set_pins(db, session_id, batch_id, relisten_id, pins)
+        view['peer_sync'] = self._sync_settings(db, session_id, view, batch_id, relisten_id)
+        return view
+
+    def abandon(self, db, session_id, batch_id, relisten_id, station_id, request_id):
+        view = abandon_mark(db, session_id, batch_id, relisten_id, station_id, request_id)
+        view['peer_sync'] = self._sync_settings(db, session_id, view, batch_id, relisten_id)
+        return view
+
+    def adopt_settings(self, db, policy, session_id, batch_id, relisten_id, pins, abandoned, approval,
+                       reopened):
+        opened = open_session(db, self.role, **policy)
+        require_station(db, opened.session_id)
+        replace_settings(db, opened.session_id, batch_id, relisten_id, pins, abandoned, approval,
+                         reopened)
+        return {'stored': relisten_id}
+
+    def approve(self, db, session_id, batch_id, relisten_id, approval_id):
+        view = approve_round(db, session_id, batch_id, relisten_id, approval_id)
+        view['peer_sync'] = self._sync_settings(db, session_id, view, batch_id, relisten_id)
+        return view
+
+    def reopen(self, db, session_id, batch_id, relisten_id):
+        view = reopen_round(db, session_id, batch_id, relisten_id)
+        view['peer_sync'] = self._sync_settings(db, session_id, view, batch_id, relisten_id)
+        return view
+
+    def sign(self, db, session_id, batch_id, relisten_id, release_id, approval_id):
+        def get_secondary():
+            result = self._peer('_observe', {'session_id': session_id})
+            return DeskSnapshot(**result['desk'])
+
+        frozen = sign_round(db, session_id, batch_id, relisten_id, release_id, approval_id, get_secondary)
+        try:
+            policy = asdict(load_session(db, session_id))
+        except Problem:
+            return {'release': frozen, 'peer_sync': 'pending'}
+        sync = self._sync('_round-release', {'policy': policy, 'session_id': session_id,
+                                             'release': frozen})
+        return {'release': frozen, 'peer_sync': sync}
+
+    def install_release(self, db, policy, session_id, release):
+        opened = open_session(db, self.role, **policy)
+        require_station(db, opened.session_id)
+        install_round_record(db, opened.session_id, release)
+        return {'stored': release['release_id']}
+
     def dispatch(self, db, operation, payload):
         shared = {'admit': admit_segment, 'correct': submit_correction, 'manifest': self.manifest,
-                  'status': self.status}
+                  'status': self.status, 'mark': self.mark, 'round': self.round,
+                  'mark-list': self.mark_list, '_relisten': self.install_round,
+                  '_round-mark': self.install_mark, '_round-settings': self.adopt_settings,
+                  '_round-release': self.install_release}
         main = {'open': self.open, 'ingest': self.ingest, 'grant': self.grant, 'recall': self.recall,
-                'issue': self.issue, 'close': self.close, 'read': self.read}
+                'issue': self.issue, 'close': self.close, 'read': self.read,
+                'relisten': self.relisten, 'pin': self.pin, 'abandon': self.abandon,
+                'approve': self.approve, 'reopen': self.reopen, 'sign': self.sign}
         secondary = {'claim': claim_credit, '_open': self.install_open, '_manifest': self.install_segments,
                      '_grant': self.install_grant, '_close-loan': self.settle, '_observe': self.observe,
                      '_freeze': self.freeze}

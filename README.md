@@ -39,10 +39,23 @@ curl -sS -H 'Content-Type: application/json' --data '{"session_id":"live","main"
 | `issue` | 主 | `session_id, release_id, segment_ids` | 正式播出稿及按序字幕 `lines` |
 | `close` | 主 | `session_id, handover_id` | 待查或含实际工作、段额和冻结稿的正式交班 |
 | `read` | 主 | `session_id, kind, record_id` | `kind` 为 `release` 或 `handover` 时返回冻结记录 |
+| `relisten` | 主 | `session_id, batch_id, relisten_id, transcript` | 重听新分段、旧串和新串 |
+| `round` | 两台 | `session_id, batch_id, relisten_id` | 该轮校改、接续判定、钉点、核定和已签稿 |
+| `mark` | 两台 | `station_id, admission_id, request_id, old_start, old_end, original, replacement` | 正式校改登记（原接段号、半开字符区间） |
+| `mark-list` | 两台 | `session_id, batch_id` | 该批已登记校改 |
+| `pin` | 主 | `session_id, batch_id, relisten_id, pins` | 值班员指定的旧/新字位置必配 |
+| `abandon` | 主 | `session_id, batch_id, relisten_id, station_id, request_id` | 明确放弃一笔未定校改 |
+| `approve` | 主 | `session_id, batch_id, relisten_id, approval_id` | 核定冻结当前判定集 |
+| `reopen` | 主 | `session_id, batch_id, relisten_id` | 撤销核定，保留旧稿、登记和原签发 |
+| `sign` | 主 | `session_id, batch_id, relisten_id, release_id, approval_id` | 按核定签发带时间的新分段稿 |
+
+`read` 也可读重听轮签发的 `release` 记录；`mark` / `round` 在两台均可用，其余轮次否决权归主台值班员。`round` 返回 `decisions`（每笔的 `status`、`candidates`、`conflict`、新旧段号）、`meta.max_pairs`、`pins`、`abandoned`、`approval` 与 `releases`。两台各自登记的校改可能在汇合后才显现重叠，此时相关笔均标 `conflict` 并待核，由值班员放弃其一。
 
 `rules.window_ms` 为正整数。`rules.sentence_endings` 可省略，默认 `。！？.!?`。两台名称必须不同，开场额为非负整数。`transcript` 是含 `source_id, start_ms, end_ms, text` 的数组。时间为非负整数毫秒，允许零时长，拒绝布尔值和反向时间窗。先按开始时刻、结束时刻及输入顺序排序，用句末或整段跨度超窗切分。恰好等于时窗可合并。单条长句独立成段。每段原文按组内顺序连接，保留完整来源。空批返回空数组且不占批次号，已提交批次按原结果复领，新增批次不会重排旧段号。
 
 `peer_sync` 为 `pending` 时，本台提交已经完成。恢复连接后可原号重投开场、收转录或借出，继续同步。转录重投同步本场完整清单。副台凭本地已有授权、素材和额度办理工作。主台借出立即扣额，副台实领立即增额。已耗额度仍算在该笔借单的累计实领中。关闭仅收回未领额，同场同笔借单使用一个收回号。若关闭回包失答，复用原收回号续办，待查间原有未借额度仍可使用。已成功首领复领优先于关闭检查，迟到的首次领取返回 `loan_closed`。同号异参返回 `request_conflict`。查单的 `returned` 只记录主台已确认归还，对端不可读时缺失的实时领取和副台工作信息使用 `null`。`outstanding` 是尚未结清的余量，实领不明时按全笔未结列示。
+
+重听以旧批号提交带时间的新分段，接续按新串重新切段。校改沿用原接段号，登记旧批串文中的非空半开字符区间、原字和替换字。全批校改不得重叠，新旧串文各至多 500 个 Unicode 码点。整批按原顺序配对相同字，使配对数最大（最长公共子序列）；不枚举全部对齐。只当所有最长对齐都把一笔校改的原区间完整映到同一个连续新区间时才自动接续，否则列出可完整接续的落点并待核。值班员可钉住若干旧字位置与新字位置必配；只有这些点能同时出现在至少一条原最长对齐中才接受，再据共同约束重判全批。未定校改可明确放弃。核定后方可签发，冻结每段实际采用的校改、版本和原字出处；跨段校改的替换字归入第一段，其余段扣除各自覆盖的原字，原时间不改。重开保留旧稿、登记和原签发。主副两台按原请求号保存和复领校改，失答重投不改已签结果。
 
 接段号按场、按台绑定到正式接段，同台同段以另一个号重投仍返回原接段并绑定该别名。校改在接段所在台提交，使用返回的整数 `admission_id`，每次有效提交推进一个版本。签发接受无重复的非空段号集合。同段两台均有校改时主台优先，使用选中台当前正式版本。稿行固定正文、台号、接段号、版本、毫秒边界和原句出处。校改推进、重开及其他发布请求均保留旧稿。
 
